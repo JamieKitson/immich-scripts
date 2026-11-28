@@ -463,6 +463,9 @@ def main():
                                     a, status = sized[0], "name_dims"
                                 else:
                                     status = "undated_ambiguous"
+                                    log(f"ambiguous {f['title']} (flickr {d}): " + "; ".join(
+                                        f"{h['path']} {asset_dims(h)} sha1={(h.get('checksum') or '-')[:8]}"
+                                        for h in hits))
                     res[i] = (f, a, status)
                 for f, a, status in res:
                     w.writerow([status, f"{f['minute']:%Y-%m-%d %H:%M}", f["title"], f["fid"], f["path"],
