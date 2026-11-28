@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Check every photo in the Flickr backup for presence in the Immich library (read-only).
 
 Flickr side: the backup files, <root>/YYYY-MM/DD-HH-MM-<title>-<flickr id>.<ext>. The crawl is
@@ -19,8 +19,12 @@ Within each minute, Flickr photos are paired with Immich assets, strongest evide
                hiding a missing photo, so check these by eye
   name_only    no match at that time, the backup file has no EXIF date taken, and Immich has exactly
                one file with the same name (its date is logged); counted as found
-  undated_missing  no match at that time, the backup file has no EXIF date taken, and Immich has
-               no file, or more than one file, with that name
+  name_hash    as name_only, but Immich has several files with that name and one has the same
+               SHA-1 as the backup file; counted as found
+  undated_ambiguous  no EXIF date, several same-named Immich files, none byte-identical (the
+               name_matches column says how many; the hash fails if the file was edited)
+  undated_no_name    no EXIF date and no Immich file with that name: very likely missing
+  undated_unchecked  no EXIF date; the name search was skipped (--no-name-fallback)
   missing      no match at that time and the backup file does have an EXIF date taken, so it
                should have matched by time
 
@@ -39,7 +43,9 @@ Immich shows 2 missing. Results go to a CSV; nothing is written to Immich or the
     ./flickr_check.py --url http://localhost:2283/api
 """
 import argparse
+import base64
 import csv
+import hashlib
 import json
 import os
 import re
@@ -55,9 +61,10 @@ from immich_favourites import FlickrIndex, Immich, iso, log, ratio_close
 NAME_RE = re.compile(r"^(\d\d)-(\d\d)-(\d\d)-(.+)-(\d+)\.([A-Za-z0-9]+)$")
 MONTH_RE = re.compile(r"^(\d{4})-(\d\d)$")
 VIDEO_EXT = {"mov", "mp4", "avi", "m4v", "3gp", "mpg", "mpeg", "wmv", "mts", "mkv", "webm"}
-STATUSES = ["found_name", "found_name_dup", "found_dims", "weak", "name_only", "undated_missing", "missing"]
+STATUSES = ["found_name", "found_name_dup", "found_dims", "weak", "name_only", "name_hash",
+            "undated_ambiguous", "undated_no_name", "undated_unchecked", "missing"]
 COLUMNS = ["status", "flickr_time", "title", "flickr_id", "flickr_path", "exif_date",
-           "asset_time", "asset_name", "asset_path", "asset_link"]
+           "name_matches", "asset_time", "asset_name", "asset_path", "asset_link"]
 
 
 def norm(name):
@@ -134,6 +141,38 @@ class Dims:
                 json.dump(self.cache, f)
 
 
+class FileSha1:
+    """Base64 SHA-1 of backup files (the form Immich reports as an asset's checksum), read in
+    full only for undated photos with several same-named Immich assets, and cached."""
+
+    def __init__(self, path):
+        self.path, self.cache, self.dirty = path, {}, False
+        try:
+            with open(path) as f:
+                self.cache = json.load(f)
+        except Exception:
+            pass
+
+    def get(self, f):
+        if f["path"] not in self.cache:
+            try:
+                h = hashlib.sha1()
+                with open(f["path"], "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(chunk)
+                self.cache[f["path"]] = base64.b64encode(h.digest()).decode()
+                self.dirty = True
+            except OSError as e:
+                log(f"cannot hash {f['path']}: {e}")
+                return None
+        return self.cache[f["path"]]
+
+    def save(self):
+        if self.dirty:
+            with open(self.path, "w") as f:
+                json.dump(self.cache, f)
+
+
 class ExifDates:
     """EXIF date taken of backup files ("" if none), read lazily and cached (slow drive)."""
 
@@ -172,7 +211,7 @@ class ExifDates:
 def slim(a):
     e = a.get("exifInfo") or {}
     return {"id": a["id"], "local": a.get("localDateTime"), "name": a.get("originalFileName"),
-            "path": a.get("originalPath"), "type": a.get("type"),
+            "path": a.get("originalPath"), "type": a.get("type"), "checksum": a.get("checksum"),
             "w": e.get("exifImageWidth"), "h": e.get("exifImageHeight")}
 
 
@@ -319,6 +358,7 @@ def main():
                     help="Skip the by-file-name Immich search for undated photos with no match by time")
     ap.add_argument("--dims-cache", default="flickr-dims.json")
     ap.add_argument("--exif-cache", default="flickr-exif.json")
+    ap.add_argument("--sha1-cache", default="flickr-sha1.json")
     ap.add_argument("--report", default="flickr-check.csv",
                     help="CSV of every Flickr photo and its result; rows are written as it goes and "
                          "photos already in it are skipped, so a rerun continues where it stopped")
@@ -357,6 +397,8 @@ def main():
 
     dims = Dims(args.dims_cache)
     exif = ExifDates(args.exif_cache)
+    sha1s = FileSha1(args.sha1_cache)
+    name_matches = {}  # flickr path -> number of Immich assets with the same name (undated only)
     groups = defaultdict(list)
     for f in flickr:
         groups[f["minute"]].append(f)
@@ -394,15 +436,25 @@ def main():
                 for i, (f, a, status) in enumerate(res):
                     if status != "missing" or exif.get(f):
                         continue  # matched, or has a date taken but nothing matched: missing
-                    status = "undated_missing"
+                    status = "undated_unchecked"
                     if not args.no_name_fallback:
                         hits = name_lookup(im, f)
-                        if len(hits) == 1:
+                        name_matches[f["path"]] = len(hits)
+                        if not hits:
+                            status = "undated_no_name"
+                        elif len(hits) == 1:
                             a, status = hits[0], "name_only"
+                        else:
+                            sha = sha1s.get(f)
+                            same = [h for h in hits if sha and h.get("checksum") == sha]
+                            if same:
+                                a, status = same[0], "name_hash"
+                            else:
+                                status = "undated_ambiguous"
                     res[i] = (f, a, status)
                 for f, a, status in res:
                     w.writerow([status, f"{f['minute']:%Y-%m-%d %H:%M}", f["title"], f["fid"], f["path"],
-                                exif.cache.get(f["path"], ""),
+                                exif.cache.get(f["path"], ""), name_matches.get(f["path"], ""),
                                 a["local"] if a else "", a["name"] if a else "", a["path"] if a else "",
                                 f"{web}/photos/{a['id']}" if a else ""])
                 fh.flush()
@@ -414,18 +466,19 @@ def main():
         finally:
             dims.save()
             exif.save()
+            sha1s.save()
 
     per_year, tot = defaultdict(Counter), Counter()
     with open(args.report, newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
             per_year[row["flickr_time"][:4]][row["status"]] += 1
             tot[row["status"]] += 1
-    print(f"\n{'year':>6} {'total':>7} " + " ".join(f"{s:>15}" for s in STATUSES))
+    print(f"\n{'year':>6} {'total':>7} " + " ".join(f"{s:>18}" for s in STATUSES))
     for y in sorted(per_year):
         c = per_year[y]
-        print(f"{y:>6} {sum(c.values()):>7} " + " ".join(f"{c[s]:>15}" for s in STATUSES))
-    print(f"{'all':>6} {sum(tot.values()):>7} " + " ".join(f"{tot[s]:>15}" for s in STATUSES))
-    print(f"\nFull log: {args.report}  (filter status=missing and undated_missing; review weak and name_only by eye)")
+        print(f"{y:>6} {sum(c.values()):>7} " + " ".join(f"{c[s]:>18}" for s in STATUSES))
+    print(f"{'all':>6} {sum(tot.values()):>7} " + " ".join(f"{tot[s]:>18}" for s in STATUSES))
+    print(f"\nFull log: {args.report}  (filter missing, undated_no_name and undated_ambiguous; review weak and name_only by eye)")
 
 
 if __name__ == "__main__":
