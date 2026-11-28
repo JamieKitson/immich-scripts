@@ -12,6 +12,8 @@ localDateTime (wall-clock time).
 Within each minute, Flickr photos are paired with Immich assets, strongest evidence first:
 
   found_name   original file name matches the Flickr title (IMG_1071 == IMG-1071)
+  found_name_dup  left over after pairing, but its name matches an asset already used for another
+               Flickr photo in that minute: the same photo uploaded to Flickr more than once
   found_dims   same pixel dimensions (either orientation)
   weak         only the time (and a compatible shape / media type) matches: a burst could be
                hiding a missing photo, so check these by eye
@@ -53,7 +55,7 @@ from immich_favourites import FlickrIndex, Immich, iso, log, ratio_close
 NAME_RE = re.compile(r"^(\d\d)-(\d\d)-(\d\d)-(.+)-(\d+)\.([A-Za-z0-9]+)$")
 MONTH_RE = re.compile(r"^(\d{4})-(\d\d)$")
 VIDEO_EXT = {"mov", "mp4", "avi", "m4v", "3gp", "mpg", "mpeg", "wmv", "mts", "mkv", "webm"}
-STATUSES = ["found_name", "found_dims", "weak", "name_only", "undated_missing", "missing"]
+STATUSES = ["found_name", "found_name_dup", "found_dims", "weak", "name_only", "undated_missing", "missing"]
 COLUMNS = ["status", "flickr_time", "title", "flickr_id", "flickr_path", "exif_date",
            "asset_time", "asset_name", "asset_path", "asset_link"]
 
@@ -259,18 +261,26 @@ def match_minute(items, avail, dims):
                 out[id(item)] = (item, a, status)
                 return
 
-    todo = list(items)
-    for status, pred in (
-        ("found_name", lambda f, a: norm(f["title"]) == norm(a["name"])),
-        ("found_dims", lambda f, a: same_dims(dims(f), asset_dims(a))),
-        ("weak", lambda f, a: (f["ext"] in VIDEO_EXT) == (a.get("type") == "VIDEO")
-                              and ratio_close(dims(f), asset_dims(a))),
-    ):
-        if not left:
-            break
-        for f in todo:
+    def by_name(f, a):
+        return norm(f["title"]) == norm(a["name"])
+
+    def pass_(status, pred):
+        for f in items:
             if id(f) not in out and left:
                 take(f, pred, status)
+
+    pass_("found_name", by_name)
+    # Leftovers whose name matches an asset already paired: the same photo uploaded to Flickr
+    # more than once (or Immich holds copies), so it is there. Done before the looser passes so
+    # it can't grab an unrelated asset. Names only: bursts share dimensions but not names.
+    for f in items:
+        if id(f) not in out:
+            a = next((a for a in avail if by_name(f, a)), None)
+            if a:
+                out[id(f)] = (f, a, "found_name_dup")
+    pass_("found_dims", lambda f, a: same_dims(dims(f), asset_dims(a)))
+    pass_("weak", lambda f, a: (f["ext"] in VIDEO_EXT) == (a.get("type") == "VIDEO")
+                               and ratio_close(dims(f), asset_dims(a)))
     return [out.get(id(f), (f, None, "missing")) for f in items]
 
 
