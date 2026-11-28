@@ -21,8 +21,11 @@ Within each minute, Flickr photos are paired with Immich assets, strongest evide
                one file with the same name (its date is logged); counted as found
   name_hash    as name_only, but Immich has several files with that name and one has the same
                SHA-1 as the backup file; counted as found
-  undated_ambiguous  no EXIF date, several same-named Immich files, none byte-identical (the
-               name_matches column says how many; the hash fails if the file was edited)
+  name_dims    as name_hash, but no hash matched (Flickr may have rewritten the file); the
+               same-named files with the backup file's pixel dimensions are identical to each
+               other, so any of them is the photo; counted as found
+  undated_ambiguous  no EXIF date, several same-named Immich files, and neither the hash nor the
+               dimensions single out one photo (name_matches says how many names matched)
   undated_no_name    no EXIF date and no Immich file with that name: very likely missing
   undated_unchecked  no EXIF date; the name search was skipped (--no-name-fallback)
   missing      no match at that time and the backup file does have an EXIF date taken, so it
@@ -61,7 +64,7 @@ from immich_favourites import FlickrIndex, Immich, iso, log, ratio_close
 NAME_RE = re.compile(r"^(\d\d)-(\d\d)-(\d\d)-(.+)-(\d+)\.([A-Za-z0-9]+)$")
 MONTH_RE = re.compile(r"^(\d{4})-(\d\d)$")
 VIDEO_EXT = {"mov", "mp4", "avi", "m4v", "3gp", "mpg", "mpeg", "wmv", "mts", "mkv", "webm"}
-STATUSES = ["found_name", "found_name_dup", "found_dims", "weak", "name_only", "name_hash",
+STATUSES = ["found_name", "found_name_dup", "found_dims", "weak", "name_only", "name_hash", "name_dims",
             "undated_ambiguous", "undated_no_name", "undated_unchecked", "missing"]
 COLUMNS = ["status", "flickr_time", "title", "flickr_id", "flickr_path", "exif_date",
            "name_matches", "asset_time", "asset_name", "asset_path", "asset_link"]
@@ -450,7 +453,16 @@ def main():
                             if same:
                                 a, status = same[0], "name_hash"
                             else:
-                                status = "undated_ambiguous"
+                                # Flickr may have rewritten the file, so the hash can miss; keep
+                                # same-named assets of the same size in pixels, and accept them
+                                # if they are all identical copies of each other.
+                                d = dims.get(f)
+                                sized = [h for h in hits if same_dims(d, asset_dims(h))]
+                                if sized and all(h.get("checksum") for h in sized) \
+                                        and len({h["checksum"] for h in sized}) == 1:
+                                    a, status = sized[0], "name_dims"
+                                else:
+                                    status = "undated_ambiguous"
                     res[i] = (f, a, status)
                 for f, a, status in res:
                     w.writerow([status, f"{f['minute']:%Y-%m-%d %H:%M}", f["title"], f["fid"], f["path"],
