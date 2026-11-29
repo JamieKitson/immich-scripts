@@ -17,6 +17,11 @@ Status of each Flickr photo:
   undated_one_name no EXIF date, exactly one Immich asset has that file name (probably there)
   undated_many_names  no EXIF date, several Immich assets share the name (can't tell)
 
+Videos (Flickr file with a video extension) have no readable EXIF date, so they go through the
+undated name check, restricted to Immich video files. The backup script saves whatever Flickr
+calls the original, so a video may arrive as a still image: an image with no EXIF date is
+also checked by name, against all Immich files.
+
 Duplicates are not counted either way: several Flickr photos may match one asset and vice versa.
 Names are compared loosely (no extension, case or punctuation). name_matches (all rows) says how
 many Immich assets share the Flickr file's name, which is a useful hint on a "missing" row.
@@ -46,6 +51,8 @@ from immich_favourites import FlickrIndex, Immich, log
 
 NAME_RE = re.compile(r"^(\d\d)-(\d\d)-(\d\d)-(.+)-(\d+)\.([A-Za-z0-9]+)$")
 MONTH_RE = re.compile(r"^(\d{4})-(\d\d)$")
+VIDEO_EXT = {"mov", "mp4", "avi", "m4v", "3gp", "mpg", "mpeg", "wmv", "mts", "mkv", "webm"}
+IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "heic", "tif", "tiff", "bmp", "nef", "cr2", "dng"}
 STATUSES = ["found", "missing", "undated_no_name", "undated_one_name", "undated_many_names"]
 COLUMNS = ["status", "exif_date", "title", "flickr_id", "flickr_path", "name_matches",
            "asset_time", "asset_name", "asset_path", "asset_camera", "asset_link"]
@@ -54,6 +61,25 @@ COLUMNS = ["status", "exif_date", "title", "flickr_id", "flickr_path", "name_mat
 def norm(name):
     """Compare names loosely: no extension, case or punctuation (Flickr turns DSC_3521 into DSC-3521)."""
     return re.sub(r"[^a-z0-9]", "", re.sub(r"\.[A-Za-z0-9]{2,4}$", "", name or "").lower())
+
+
+TITLE_EXT_RE = re.compile(r"-(" + "|".join(sorted(VIDEO_EXT | IMAGE_EXT)) + r")$", re.I)
+
+
+def title_ext(title):
+    """Flickr titles made from file names keep the extension as a suffix: WP_20160402_001.mp4
+    is titled WP-20160402-001-mp4. Returns it (lower case) or ''."""
+    m = TITLE_EXT_RE.search(title)
+    return m[1].lower() if m else ""
+
+
+def title_key(f):
+    return norm(TITLE_EXT_RE.sub("", f["title"]))
+
+
+def flickr_is_video(f):
+    """A video extension on the file, or on the title (a video the backup saved as a still image)."""
+    return f["ext"] in VIDEO_EXT or title_ext(f["title"]) in VIDEO_EXT
 
 
 def parse_bound(s, end):
@@ -173,6 +199,10 @@ def load_assets(im, cache_path, refetch):
     return assets
 
 
+def is_video(a):
+    return (a["name"] or "").rsplit(".", 1)[-1].lower() in VIDEO_EXT
+
+
 def to_dt(s):
     try:
         return datetime.fromisoformat(s.replace("Z", "+00:00")).replace(tzinfo=None, microsecond=0)
@@ -196,11 +226,14 @@ def build_indexes(assets):
 # ---------------------------------------------------------------- matching
 def classify(f, date, by_second, by_name):
     """-> (status, asset or None, number of assets with the same name)."""
-    names = by_name.get(norm(f["title"]), [])
+    names = by_name.get(title_key(f), [])
     taken = parse_exif(date)
     if taken:
         hits = by_second.get(taken)
         return ("found", hits[0], len(names)) if hits else ("missing", None, len(names))
+    if flickr_is_video(f):
+        # Videos are rare and have no readable EXIF date: only other videos can be the same file.
+        names = [a for a in names if is_video(a)]
     if not names:
         return "undated_no_name", None, 0
     if len(names) == 1:
@@ -274,13 +307,15 @@ def main():
                 w.writerow([status, date, f["title"], f["fid"], f["path"], n,
                             a["local"] if a else "", a["name"] if a else "", a["path"] if a else "",
                             a["camera"] if a else "", f"{web}/photos/{a['id']}" if a else ""])
+                fh.flush()
                 if i % 500 == 0:
-                    fh.flush()
+                    os.fsync(fh.fileno())
                     log(f"  {i}/{len(todo)} done")
         except KeyboardInterrupt:
             log("interrupted; run again to continue from there")
         finally:
             fh.flush()
+            os.fsync(fh.fileno())
 
     # Summary and missing list come from the whole report, including earlier runs.
     counts, missing = Counter(), []
