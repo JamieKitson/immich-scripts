@@ -19,10 +19,12 @@ Status of each Flickr photo:
   undated_one_name no EXIF date, exactly one Immich asset has that file name (probably there)
   undated_many_names  no EXIF date, several Immich assets share the name (can't tell)
 
-Videos (Flickr file with a video extension) have no readable EXIF date, so they go through the
-undated name check, restricted to Immich video files. The backup script saves whatever Flickr
-calls the original, so a video may arrive as a still image: an image with no EXIF date is
-also checked by name, against all Immich files.
+Videos have no readable EXIF date, so they go through the undated name check, restricted to Immich
+video files. The backup script saves whatever Flickr calls the original, so a video may arrive as
+a still image. zip_contents.txt (the Flickr export's file list, title_flickrId.ext) says
+definitively which ids are videos; for ids not in it, videos are guessed from the file extension,
+a video extension on the title (-mp4), or a VID/MVI name. An image with no EXIF date that is not a
+video is also checked by name, against all Immich files.
 
 Duplicates are not counted either way: several Flickr photos may match one asset and vice versa.
 Names are compared loosely (no extension, case or punctuation). name_matches (all rows) says how
@@ -57,7 +59,7 @@ from immich_favourites import FlickrIndex, Immich, log
 
 NAME_RE = re.compile(r"^(\d\d)-(\d\d)-(\d\d)-(.+)-(\d+)\.([A-Za-z0-9]+)$")
 MONTH_RE = re.compile(r"^(\d{4})-(\d\d)$")
-VIDEO_EXT = {"mov", "mp4", "avi", "m4v", "3gp", "mpg", "mpeg", "wmv", "mts", "mkv", "webm"}
+VIDEO_EXT = {"mov", "mp4", "avi", "m4v", "3gp", "mpg", "mpeg", "wmv", "mts", "mkv", "webm", "ogg", "ogv"}
 IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "heic", "tif", "tiff", "bmp", "nef", "cr2", "dng"}
 STATUSES = ["found", "missing", "film_scan", "undated_no_name", "undated_one_name", "undated_many_names"]
 COLUMNS = ["status", "exif_date", "title", "flickr_id", "flickr_path", "name_matches",
@@ -83,9 +85,33 @@ def title_key(f):
     return norm(TITLE_EXT_RE.sub("", f["title"]))
 
 
+VIDEO_NAME_RE = re.compile(r"^(VID|MVI)[-_ ]?\d", re.I)  # Android VID_2017..., Canon MVI_1234
+
+
+ZIP_EXT = {}  # Flickr id -> real extension, from the Flickr export's file list (zip_contents.txt)
+ZIP_NAME_RE = re.compile(r"_(\d+)\.([A-Za-z0-9]+)$")
+
+
+def load_zip_contents(path):
+    """Lines like title_flickrId.ext (any directory part is ignored) -> {id: ext}."""
+    exts = {}
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            m = ZIP_NAME_RE.search(line.strip().replace("\\", "/").rsplit("/", 1)[-1])
+            if m and m[2].lower() not in ("json", "zip"):  # metadata and archives, not photos
+                exts[m[1]] = m[2].lower()
+    return exts
+
+
 def flickr_is_video(f):
-    """A video extension on the file, or on the title (a video the backup saved as a still image)."""
-    return f["ext"] in VIDEO_EXT or title_ext(f["title"]) in VIDEO_EXT
+    """Definitive if the Flickr export lists the photo's id: video iff its real extension is a video
+    one. Otherwise guess: a video extension on the file or the title, or a name only videos get
+    (VID-..., MVI-...). The backup may have saved a video as a still image."""
+    real = ZIP_EXT.get(f.get("fid"))
+    if real:
+        return real in VIDEO_EXT
+    return (f["ext"] in VIDEO_EXT or title_ext(f["title"]) in VIDEO_EXT
+            or bool(VIDEO_NAME_RE.match(f["title"])))
 
 
 def parse_bound(s, end):
@@ -296,6 +322,9 @@ def main():
     ap.add_argument("--since", help="First month/day to check, YYYY-MM or YYYY-MM-DD (default: everything)")
     ap.add_argument("--until", help="Last month/day to check, inclusive (default: everything)")
     ap.add_argument("--exif-cache", default="flickr-exif.json")
+    ap.add_argument("--zip-contents", default="zip_contents.txt",
+                    help="list of the files in the Flickr export (title_flickrId.ext), used to tell "
+                         "which Flickr ids are really videos")
     ap.add_argument("--camera-cache", default="flickr-camera.jsonl")
     ap.add_argument("--immich-cache", default="immich-index.json")
     ap.add_argument("--refetch", action="store_true", help="Download the Immich metadata again")
@@ -317,6 +346,13 @@ def main():
     flickr, ignored = load_flickr(index, since, until)
     if not flickr:
         sys.exit("no Flickr backup photos in that range")
+    if os.path.exists(args.zip_contents):
+        ZIP_EXT.update(load_zip_contents(args.zip_contents))
+        known = sum(1 for f in flickr if f["fid"] in ZIP_EXT)
+        log(f"{len(ZIP_EXT)} ids in {args.zip_contents}; {known} of {len(flickr)} backup files "
+            f"found there, the rest use name heuristics for videos")
+    else:
+        log(f"{args.zip_contents} not found: guessing which files are videos from their names")
     exif = ExifDates(args.exif_cache)
     uncached = sum(1 for f in flickr if f["path"] not in exif.cache)
     if uncached:
@@ -376,7 +412,7 @@ def main():
             counts[row["status"]] += 1
             ext = row["flickr_path"].rsplit(".", 1)[-1].lower()
             absent = row["status"] in ("missing", "undated_no_name")
-            if flickr_is_video({"ext": ext, "title": row["title"]}):
+            if flickr_is_video({"ext": ext, "title": row["title"], "fid": row["flickr_id"]}):
                 # A video saved as a still image is only a poster: it has to be downloaded again
                 # whether or not the library has the video. A real video file is listed if absent.
                 kind = "video_file" if ext in VIDEO_EXT else "still_image"
