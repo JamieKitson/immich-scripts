@@ -21,8 +21,9 @@ Duplicates are not counted either way: several Flickr photos may match one asset
 Names are compared loosely (no extension, case or punctuation). name_matches (all rows) says how
 many Immich assets share the Flickr file's name, which is a useful hint on a "missing" row.
 
-Writes flickr-check.csv (every photo) and flickr-missing.txt (paths of the missing ones). Nothing
-is written to Immich or the backup.
+Writes flickr-check.csv (every photo) and flickr-missing.txt (paths of the missing ones). Rows are
+written as it goes; rerunning continues after the photos already in the CSV (--restart starts
+over). Nothing is written to Immich or the backup.
 
     pip install requests pillow
     export IMMICH_API_KEY=xxxx
@@ -221,7 +222,10 @@ def main():
     ap.add_argument("--exif-cache", default="flickr-exif.json")
     ap.add_argument("--immich-cache", default="immich-index.json")
     ap.add_argument("--refetch", action="store_true", help="Download the Immich metadata again")
-    ap.add_argument("--report", default="flickr-check.csv")
+    ap.add_argument("--report", default="flickr-check.csv",
+                    help="CSV of every Flickr photo and its result; rows are written as it goes and "
+                         "photos already in it are skipped, so a rerun continues where it stopped")
+    ap.add_argument("--restart", action="store_true", help="Overwrite the report and start from scratch")
     ap.add_argument("--missing-list", default="flickr-missing.txt")
     args = ap.parse_args()
 
@@ -245,19 +249,46 @@ def main():
     assets = load_assets(Immich(args.url, args.api_key), args.immich_cache, args.refetch)
     by_second, by_name = build_indexes(assets)
 
-    counts, missing = Counter(), []
-    with open(args.report, "w", newline="", encoding="utf-8") as fh:
+    # Resume: photos already in the report are skipped and the rest appended.
+    done = set()
+    exists = os.path.exists(args.report) and os.path.getsize(args.report) > 0
+    if exists and not args.restart:
+        with open(args.report, newline="", encoding="utf-8") as fh:
+            rd = csv.DictReader(fh)
+            if rd.fieldnames != COLUMNS:
+                sys.exit(f"{args.report} has different columns (older version?): move it aside "
+                         f"or pass --restart to overwrite it")
+            done = {row["flickr_path"] for row in rd}
+    new_file = args.restart or not exists
+    todo = [f for f in flickr if f["path"] not in done]
+    log(f"{len(done)} photos already in {args.report}, {len(todo)} to do")
+
+    with open(args.report, "w" if new_file else "a", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(COLUMNS)
-        for f in flickr:
-            date = exif.cache[f["path"]]
-            status, a, n = classify(f, date, by_second, by_name)
-            counts[status] += 1
-            if status == "missing":
-                missing.append(f["path"])
-            w.writerow([status, date, f["title"], f["fid"], f["path"], n,
-                        a["local"] if a else "", a["name"] if a else "", a["path"] if a else "",
-                        a["camera"] if a else "", f"{web}/photos/{a['id']}" if a else ""])
+        if new_file:
+            w.writerow(COLUMNS)
+        try:
+            for i, f in enumerate(todo, 1):
+                date = exif.cache[f["path"]]
+                status, a, n = classify(f, date, by_second, by_name)
+                w.writerow([status, date, f["title"], f["fid"], f["path"], n,
+                            a["local"] if a else "", a["name"] if a else "", a["path"] if a else "",
+                            a["camera"] if a else "", f"{web}/photos/{a['id']}" if a else ""])
+                if i % 500 == 0:
+                    fh.flush()
+                    log(f"  {i}/{len(todo)} done")
+        except KeyboardInterrupt:
+            log("interrupted; run again to continue from there")
+        finally:
+            fh.flush()
+
+    # Summary and missing list come from the whole report, including earlier runs.
+    counts, missing = Counter(), []
+    with open(args.report, newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            counts[row["status"]] += 1
+            if row["status"] == "missing":
+                missing.append(row["flickr_path"])
     with open(args.missing_list, "w", encoding="utf-8") as fh:
         fh.write("".join(p + "\n" for p in missing))
 
