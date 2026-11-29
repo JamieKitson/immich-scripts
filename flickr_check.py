@@ -13,6 +13,8 @@ Status of each Flickr photo:
 
   found            an Immich asset has the same date taken
   missing          has a date taken, nothing in Immich has it  <- the ones to copy across
+  film_scan        no EXIF date, no name match, but the camera is a Noritsu film scanner: all film
+                   scans are known to be in the library, so it is counted as present
   undated_no_name  no EXIF date, and no Immich asset has that file name
   undated_one_name no EXIF date, exactly one Immich asset has that file name (probably there)
   undated_many_names  no EXIF date, several Immich assets share the name (can't tell)
@@ -53,7 +55,7 @@ NAME_RE = re.compile(r"^(\d\d)-(\d\d)-(\d\d)-(.+)-(\d+)\.([A-Za-z0-9]+)$")
 MONTH_RE = re.compile(r"^(\d{4})-(\d\d)$")
 VIDEO_EXT = {"mov", "mp4", "avi", "m4v", "3gp", "mpg", "mpeg", "wmv", "mts", "mkv", "webm"}
 IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "heic", "tif", "tiff", "bmp", "nef", "cr2", "dng"}
-STATUSES = ["found", "missing", "undated_no_name", "undated_one_name", "undated_many_names"]
+STATUSES = ["found", "missing", "film_scan", "undated_no_name", "undated_one_name", "undated_many_names"]
 COLUMNS = ["status", "exif_date", "title", "flickr_id", "flickr_path", "name_matches",
            "asset_time", "asset_name", "asset_path", "asset_camera", "asset_link"]
 
@@ -166,6 +168,43 @@ class ExifDates:
                 json.dump(self.cache, f)
 
 
+class Cameras:
+    """Camera "make model" read from the EXIF of backup files, only for the few files that need it
+    (slow drive). Cached as JSON lines, one appended and flushed per file."""
+
+    def __init__(self, path):
+        self.path, self.cache = path, {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        k, v = json.loads(line)
+                        self.cache[k] = v
+                    except ValueError:
+                        pass  # half-written last line
+        except OSError:
+            pass
+        self.fh = open(path, "a", encoding="utf-8")
+
+    def get(self, f):
+        if f["path"] not in self.cache:
+            cam = ""
+            try:
+                with Image.open(f["path"]) as im:
+                    ex = im.getexif()
+                    cam = " ".join(str(ex.get(t) or "").strip("\x00 ").strip() for t in (0x010F, 0x0110)).strip()
+            except Exception:
+                pass
+            self.cache[f["path"]] = cam
+            self.fh.write(json.dumps([f["path"], cam]) + "\n")
+            self.fh.flush()
+        return self.cache[f["path"]]
+
+
+def is_film_scan(camera):
+    return "noritsu" in camera.lower()
+
+
 # ---------------------------------------------------------------- immich side
 def slim(a):
     e = a.get("exifInfo") or {}
@@ -253,6 +292,7 @@ def main():
     ap.add_argument("--since", help="First month/day to check, YYYY-MM or YYYY-MM-DD (default: everything)")
     ap.add_argument("--until", help="Last month/day to check, inclusive (default: everything)")
     ap.add_argument("--exif-cache", default="flickr-exif.json")
+    ap.add_argument("--camera-cache", default="flickr-camera.jsonl")
     ap.add_argument("--immich-cache", default="immich-index.json")
     ap.add_argument("--refetch", action="store_true", help="Download the Immich metadata again")
     ap.add_argument("--report", default="flickr-check.csv",
@@ -293,6 +333,7 @@ def main():
                          f"or pass --restart to overwrite it")
             done = {row["flickr_path"] for row in rd}
     new_file = args.restart or not exists
+    cameras = Cameras(args.camera_cache)
     todo = [f for f in flickr if f["path"] not in done]
     log(f"{len(done)} photos already in {args.report}, {len(todo)} to do")
 
@@ -304,9 +345,15 @@ def main():
             for i, f in enumerate(todo, 1):
                 date = exif.cache[f["path"]]
                 status, a, n = classify(f, date, by_second, by_name)
+                cam = ""
+                if status == "undated_no_name" and not flickr_is_video(f):
+                    # No date and no name match: read the camera (slow, so only these files).
+                    cam = cameras.get(f)
+                    if is_film_scan(cam):
+                        status = "film_scan"
                 w.writerow([status, date, f["title"], f["fid"], f["path"], n,
                             a["local"] if a else "", a["name"] if a else "", a["path"] if a else "",
-                            a["camera"] if a else "", f"{web}/photos/{a['id']}" if a else ""])
+                            a["camera"] if a else cam, f"{web}/photos/{a['id']}" if a else ""])
                 fh.flush()
                 if i % 500 == 0:
                     os.fsync(fh.fileno())
