@@ -28,7 +28,11 @@ Duplicates are not counted either way: several Flickr photos may match one asset
 Names are compared loosely (no extension, case or punctuation). name_matches (all rows) says how
 many Immich assets share the Flickr file's name, which is a useful hint on a "missing" row.
 
-Writes flickr-check.csv (every photo) and flickr-missing.txt (paths of the missing ones). Rows are
+Writes flickr-check.csv (every photo), flickr-missing.txt (paths of the missing photos, to copy
+across) and flickr-missing-videos.txt (videos needing attention, tab separated: video_file if the backup
+holds the real video and it is missing from Immich; still_image if the backup only holds a poster,
+listed whatever its status, so the video must be downloaded from Flickr again; then the CSV
+status, the Flickr id, a link that redirects to its page, and the backup path). Rows are
 written as it goes; rerunning continues after the photos already in the CSV (--restart starts
 over). Nothing is written to Immich or the backup.
 
@@ -300,6 +304,7 @@ def main():
                          "photos already in it are skipped, so a rerun continues where it stopped")
     ap.add_argument("--restart", action="store_true", help="Overwrite the report and start from scratch")
     ap.add_argument("--missing-list", default="flickr-missing.txt")
+    ap.add_argument("--missing-videos", default="flickr-missing-videos.txt")
     args = ap.parse_args()
 
     if not args.api_key:
@@ -365,20 +370,33 @@ def main():
             os.fsync(fh.fileno())
 
     # Summary and missing list come from the whole report, including earlier runs.
-    counts, missing = Counter(), []
+    counts, missing, videos = Counter(), [], []
     with open(args.report, newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
             counts[row["status"]] += 1
-            if row["status"] == "missing":
+            ext = row["flickr_path"].rsplit(".", 1)[-1].lower()
+            absent = row["status"] in ("missing", "undated_no_name")
+            if flickr_is_video({"ext": ext, "title": row["title"]}):
+                # A video saved as a still image is only a poster: it has to be downloaded again
+                # whether or not the library has the video. A real video file is listed if absent.
+                kind = "video_file" if ext in VIDEO_EXT else "still_image"
+                if absent or kind == "still_image":
+                    videos.append(f"{kind}\t{row['status']}\t{row['flickr_id']}\t"
+                                  f"https://www.flickr.com/photo.gne?id={row['flickr_id']}\t"
+                                  f"{row['flickr_path']}\n")
+            elif row["status"] == "missing":
                 missing.append(row["flickr_path"])
     with open(args.missing_list, "w", encoding="utf-8") as fh:
         fh.write("".join(p + "\n" for p in missing))
+    with open(args.missing_videos, "w", encoding="utf-8") as fh:
+        fh.write("".join(videos))
 
     print()
     for s in STATUSES:
         print(f"{s:>20} {counts[s]:>8}")
     print(f"{'total':>20} {sum(counts.values()):>8}")
-    print(f"\nFull results: {args.report}; missing files listed in {args.missing_list}")
+    print(f"\nFull results: {args.report}; missing photos listed in {args.missing_list}, "
+          f"missing videos in {args.missing_videos}")
 
 
 if __name__ == "__main__":
