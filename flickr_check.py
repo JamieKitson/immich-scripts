@@ -19,6 +19,11 @@ Status of each Flickr photo:
   undated_one_name no EXIF date, exactly one Immich asset has that file name (probably there)
   undated_many_names  no EXIF date, several Immich assets share the name (can't tell)
 
+Flickr videos get their own statuses, with a video_ prefix: video_found (same date taken),
+video_missing (dated, not in Immich), video_no_name, video_one_name, video_many_names (no date;
+by name among Immich video files only). video_one_name / video_many_names mean an existing Immich
+video was found, so they are not written to the missing-videos file.
+
 Videos have no readable EXIF date, so they go through the undated name check, restricted to Immich
 video files. The backup script saves whatever Flickr calls the original, so a video may arrive as
 a still image. zip_contents.txt (the Flickr export's file list, title_flickrId.ext) says
@@ -61,7 +66,10 @@ NAME_RE = re.compile(r"^(\d\d)-(\d\d)-(\d\d)-(.+)-(\d+)\.([A-Za-z0-9]+)$")
 MONTH_RE = re.compile(r"^(\d{4})-(\d\d)$")
 VIDEO_EXT = {"mov", "mp4", "avi", "m4v", "3gp", "mpg", "mpeg", "wmv", "mts", "mkv", "webm", "ogg", "ogv"}
 IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "heic", "tif", "tiff", "bmp", "nef", "cr2", "dng"}
-STATUSES = ["found", "missing", "film_scan", "undated_no_name", "undated_one_name", "undated_many_names"]
+STATUSES = ["found", "missing", "film_scan", "undated_no_name", "undated_one_name", "undated_many_names",
+            "video_found", "video_missing", "video_no_name", "video_one_name", "video_many_names"]
+VIDEO_STATUS = {"found": "video_found", "missing": "video_missing", "undated_no_name": "video_no_name",
+                "undated_one_name": "video_one_name", "undated_many_names": "video_many_names"}
 COLUMNS = ["status", "exif_date", "title", "flickr_id", "flickr_path", "name_matches",
            "asset_time", "asset_name", "asset_path", "asset_camera", "asset_link"]
 
@@ -88,18 +96,19 @@ def title_key(f):
 VIDEO_NAME_RE = re.compile(r"^(VID|MVI)[-_ ]?\d", re.I)  # Android VID_2017..., Canon MVI_1234
 
 
-ZIP_EXT = {}  # Flickr id -> real extension, from the Flickr export's file list (zip_contents.txt)
+ZIP_EXT = {}  # Flickr id -> set of extensions, from the Flickr export's file list (zip_contents.txt)
 ZIP_NAME_RE = re.compile(r"_(\d+)\.([A-Za-z0-9]+)$")
 
 
 def load_zip_contents(path):
-    """Lines like title_flickrId.ext (any directory part is ignored) -> {id: ext}."""
+    """Lines like title_flickrId.ext (any directory part is ignored) -> {id: {ext, ...}}. An id can
+    have several files (e.g. a video and its poster image)."""
     exts = {}
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
             m = ZIP_NAME_RE.search(line.strip().replace("\\", "/").rsplit("/", 1)[-1])
             if m and m[2].lower() not in ("json", "zip"):  # metadata and archives, not photos
-                exts[m[1]] = m[2].lower()
+                exts.setdefault(m[1], set()).add(m[2].lower())
     return exts
 
 
@@ -109,7 +118,7 @@ def flickr_is_video(f):
     (VID-..., MVI-...). The backup may have saved a video as a still image."""
     real = ZIP_EXT.get(f.get("fid"))
     if real:
-        return real in VIDEO_EXT
+        return bool(real & VIDEO_EXT)
     return (f["ext"] in VIDEO_EXT or title_ext(f["title"]) in VIDEO_EXT
             or bool(VIDEO_NAME_RE.match(f["title"])))
 
@@ -386,8 +395,10 @@ def main():
             for i, f in enumerate(todo, 1):
                 date = exif.cache[f["path"]]
                 status, a, n = classify(f, date, by_second, by_name)
+                if flickr_is_video(f):
+                    status = VIDEO_STATUS[status]
                 cam = ""
-                if status == "undated_no_name" and not flickr_is_video(f):
+                if status == "undated_no_name":
                     # No date and no name match: read the camera (slow, so only these files).
                     cam = cameras.get(f)
                     if is_film_scan(cam):
@@ -411,12 +422,14 @@ def main():
         for row in csv.DictReader(fh):
             counts[row["status"]] += 1
             ext = row["flickr_path"].rsplit(".", 1)[-1].lower()
-            absent = row["status"] in ("missing", "undated_no_name")
+            absent = row["status"] in ("video_missing", "video_no_name", "missing", "undated_no_name")
+            # video_one_name / video_many_names matched an existing Immich video file by name
+            present = row["status"] in ("video_one_name", "video_many_names")
             if flickr_is_video({"ext": ext, "title": row["title"], "fid": row["flickr_id"]}):
                 # A video saved as a still image is only a poster: it has to be downloaded again
                 # whether or not the library has the video. A real video file is listed if absent.
                 kind = "video_file" if ext in VIDEO_EXT else "still_image"
-                if absent or kind == "still_image":
+                if absent or (kind == "still_image" and not present):
                     videos.append(f"{kind}\t{row['status']}\t{row['flickr_id']}\t"
                                   f"https://www.flickr.com/photo.gne?id={row['flickr_id']}\t"
                                   f"{row['flickr_path']}\n")
