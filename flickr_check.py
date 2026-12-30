@@ -24,6 +24,12 @@ video_missing (dated, not in Immich), video_no_name, video_one_name, video_many_
 by name among Immich video files only). video_one_name / video_many_names mean an existing Immich
 video was found, so they are not written to the missing-videos file.
 
+video_in_series is for renamed videos (Sledging-I for MVI_0178.AVI) that can't match by name: the
+videos uploaded just before/after it (same month, within 6 hours) matched Immich videos, and
+unclaimed Immich videos remain in those folders, so the original is probably there. name_matches
+is the number of such candidates; asset_name lists them and asset_path is their folder. These
+are treated as present. Rerun with --restart to reclassify rows already in the CSV.
+
 Videos have no readable EXIF date, so they go through the undated name check, restricted to Immich
 video files. The backup script saves whatever Flickr calls the original, so a video may arrive as
 a still image. zip_contents.txt (the Flickr export's file list, title_flickrId.ext) says
@@ -67,7 +73,8 @@ MONTH_RE = re.compile(r"^(\d{4})-(\d\d)$")
 VIDEO_EXT = {"mov", "mp4", "avi", "m4v", "3gp", "mpg", "mpeg", "wmv", "mts", "mkv", "webm", "ogg", "ogv"}
 IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "heic", "tif", "tiff", "bmp", "nef", "cr2", "dng"}
 STATUSES = ["found", "missing", "film_scan", "undated_no_name", "undated_one_name", "undated_many_names",
-            "video_found", "video_missing", "video_no_name", "video_one_name", "video_many_names"]
+            "video_found", "video_missing", "video_no_name", "video_one_name", "video_many_names",
+            "video_in_series"]
 VIDEO_STATUS = {"found": "video_found", "missing": "video_missing", "undated_no_name": "video_no_name",
                 "undated_one_name": "video_one_name", "undated_many_names": "video_many_names"}
 COLUMNS = ["status", "exif_date", "title", "flickr_id", "flickr_path", "name_matches",
@@ -319,6 +326,55 @@ def classify(f, date, by_second, by_name):
     return "undated_many_names", names[0], len(names)
 
 
+SERIES_WINDOW = 6 * 3600  # seconds: how close in upload time a neighbouring video must be
+
+
+def find_series(flickr, exif, by_second, by_name, all_assets):
+    """Renamed videos (Flickr title "Sledging-I" for MVI_0178.AVI) can't be matched by name. But
+    they are uploaded in a batch with videos that did match, and the originals sit in the same
+    folder. For each undated video with no name match, find the matched videos just before and
+    after it (same backup month, within SERIES_WINDOW) and return
+    {flickr path: (unclaimed Immich videos in those assets' folders)}. Videos that already
+    matched some Flickr video (by name or date) are 'claimed' and not offered again."""
+    vids, claimed = [], set()
+    for f in flickr:
+        if not flickr_is_video(f):
+            continue
+        status, a, _ = classify(f, exif.cache[f["path"]], by_second, by_name)
+        names = [a] if a else []
+        if status == "undated_many_names":
+            names = [x for x in by_name.get(title_key(f), []) if is_video(x)]
+        claimed.update(x["id"] for x in names)
+        vids.append((f, status, a))
+    by_dir = defaultdict(list)
+    for a in all_assets:
+        if is_video(a) and a["path"]:
+            by_dir[os.path.dirname(a["path"])].append(a)
+
+    def anchor(v):  # (flickr video, status, asset) -> its Immich folder, if it matched one
+        return os.path.dirname(v[2]["path"]) if v[2] and v[2]["path"] else None
+
+    result = {}
+    for i, (f, status, _) in enumerate(vids):
+        if status != "undated_no_name":
+            continue
+        dirs = set()
+        for rng in (range(i - 1, -1, -1), range(i + 1, len(vids))):
+            for j in rng:
+                g = vids[j][0]
+                if (os.path.dirname(g["path"]) != os.path.dirname(f["path"])
+                        or abs((g["minute"] - f["minute"]).total_seconds()) > SERIES_WINDOW):
+                    break
+                d = anchor(vids[j])
+                if d:
+                    dirs.add(d)
+                    break
+        cands = [a for d in sorted(dirs) for a in by_dir[d] if a["id"] not in claimed]
+        if cands:
+            result[f["path"]] = cands
+    return result
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default=os.environ.get("IMMICH_URL", "http://localhost:2283/api"),
@@ -371,6 +427,7 @@ def main():
 
     assets = load_assets(Immich(args.url, args.api_key), args.immich_cache, args.refetch)
     by_second, by_name = build_indexes(assets)
+    series = find_series(flickr, exif, by_second, by_name, assets)
 
     # Resume: photos already in the report are skipped and the rest appended.
     done = set()
@@ -397,6 +454,11 @@ def main():
                 status, a, n = classify(f, date, by_second, by_name)
                 if flickr_is_video(f):
                     status = VIDEO_STATUS[status]
+                    if status == "video_no_name" and f["path"] in series:
+                        cands = series[f["path"]]
+                        status, n = "video_in_series", len(cands)
+                        a = {"local": "", "name": "; ".join(c["name"] for c in cands[:10]),
+                             "path": os.path.dirname(cands[0]["path"]), "camera": "", "id": None}
                 cam = ""
                 if status == "undated_no_name":
                     # No date and no name match: read the camera (slow, so only these files).
@@ -405,7 +467,7 @@ def main():
                         status = "film_scan"
                 w.writerow([status, date, f["title"], f["fid"], f["path"], n,
                             a["local"] if a else "", a["name"] if a else "", a["path"] if a else "",
-                            a["camera"] if a else cam, f"{web}/photos/{a['id']}" if a else ""])
+                            a["camera"] if a else cam, f"{web}/photos/{a['id']}" if a and a["id"] else ""])
                 fh.flush()
                 if i % 500 == 0:
                     os.fsync(fh.fileno())
@@ -424,7 +486,7 @@ def main():
             ext = row["flickr_path"].rsplit(".", 1)[-1].lower()
             absent = row["status"] in ("video_missing", "video_no_name", "missing", "undated_no_name")
             # video_one_name / video_many_names matched an existing Immich video file by name
-            present = row["status"] in ("video_one_name", "video_many_names")
+            present = row["status"] in ("video_one_name", "video_many_names", "video_in_series")
             if flickr_is_video({"ext": ext, "title": row["title"], "fid": row["flickr_id"]}):
                 # A video saved as a still image is only a poster: it has to be downloaded again
                 # whether or not the library has the video. A real video file is listed if absent.
