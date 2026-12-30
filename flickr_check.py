@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """List Flickr backup photos that are missing from the Immich library (read-only).
 
 Photos are linked by EXIF date taken, to the second. The Flickr dates come from the cache that
@@ -28,11 +28,14 @@ video_in_series is for renamed videos (Sledging-I for MVI_0178.AVI) that can't m
 videos uploaded just before/after it (same month, within 6 hours) matched Immich videos, and
 unclaimed Immich videos remain in those folders, so the original is probably there. name_matches
 is the number of such candidates; asset_name lists them and asset_path is their folder. These
-are treated as present. Rerun with --restart to reclassify rows already in the CSV.
+are treated as present. A video whose title is still its file name is never put in a series.
+
+whatsapp is a WhatsApp image or video (IMG-20160213-WA0003) that is not in Immich. These are not
+wanted in the library, so they are counted but left out of every list. Rerun with --restart to reclassify rows already in the CSV.
 
 Videos have no readable EXIF date, so they go through the undated name check, restricted to Immich
 video files. The backup script saves whatever Flickr calls the original, so a video may arrive as
-a still image. zip_contents.txt (the Flickr export's file list, title_flickrId.ext) says
+a still image. zip_contents.txt (the Flickr export's file list) says
 definitively which ids are videos; for ids not in it, videos are guessed from the file extension,
 a video extension on the title (-mp4), or a VID/MVI name. An image with no EXIF date that is not a
 video is also checked by name, against all Immich files.
@@ -42,7 +45,7 @@ Names are compared loosely (no extension, case or punctuation). name_matches (al
 many Immich assets share the Flickr file's name, which is a useful hint on a "missing" row.
 
 Writes flickr-check.csv (every photo), flickr-missing.txt (paths of the missing photos, to copy
-across) and flickr-missing-videos.txt (videos needing attention, tab separated: video_file if the backup
+across), flickr-maybe-missing.txt (undated_no_name photos, to review) and flickr-missing-videos.txt (videos needing attention, tab separated: video_file if the backup
 holds the real video and it is missing from Immich; still_image if the backup only holds a poster,
 listed whatever its status, so the video must be downloaded from Flickr again; then the CSV
 status, the Flickr id, a link that redirects to its page, and the backup path). Rows are
@@ -58,6 +61,7 @@ import argparse
 import csv
 import json
 import os
+import posixpath
 import re
 import sys
 import time
@@ -74,7 +78,7 @@ VIDEO_EXT = {"mov", "mp4", "avi", "m4v", "3gp", "mpg", "mpeg", "wmv", "mts", "mk
 IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "heic", "tif", "tiff", "bmp", "nef", "cr2", "dng"}
 STATUSES = ["found", "missing", "film_scan", "undated_no_name", "undated_one_name", "undated_many_names",
             "video_found", "video_missing", "video_no_name", "video_one_name", "video_many_names",
-            "video_in_series"]
+            "video_in_series", "whatsapp"]
 VIDEO_STATUS = {"found": "video_found", "missing": "video_missing", "undated_no_name": "video_no_name",
                 "undated_one_name": "video_one_name", "undated_many_names": "video_many_names"}
 COLUMNS = ["status", "exif_date", "title", "flickr_id", "flickr_path", "name_matches",
@@ -101,21 +105,32 @@ def title_key(f):
 
 
 VIDEO_NAME_RE = re.compile(r"^(VID|MVI)[-_ ]?\d", re.I)  # Android VID_2017..., Canon MVI_1234
+WHATSAPP_RE = re.compile(r"^(IMG|VID)[-_]\d{8}[-_]WA\d+", re.I)
+
+
+def is_renamed(title):
+    """True if the title was typed by a person. A title that is still the file name (VID-..., MVI-...,
+    WP-20150915-..., anything ending -mp4) would have matched by name if the file were in Immich."""
+    return not (VIDEO_NAME_RE.match(title) or title_ext(title) or re.match(r"WP[-_]\d{8}", title, re.I))
 
 
 ZIP_EXT = {}  # Flickr id -> set of extensions, from the Flickr export's file list (zip_contents.txt)
-ZIP_NAME_RE = re.compile(r"_(\d+)\.([A-Za-z0-9]+)$")
+# Videos are title_flickrId.ext, photos title_flickrId_o.ext, untitled photos flickrId_secret_o.ext
+ZIP_NAME_RE = re.compile(r"_(\d+)(?:_o)?\.([A-Za-z0-9]+)$")
+ZIP_UNTITLED_RE = re.compile(r"^(\d+)_[0-9a-f]{10}_o\.([A-Za-z0-9]+)$")
 
 
 def load_zip_contents(path):
-    """Lines like title_flickrId.ext (any directory part is ignored) -> {id: {ext, ...}}. An id can
+    """The export's file names (any directory part is ignored) -> {id: {ext, ...}}. An id can
     have several files (e.g. a video and its poster image)."""
     exts = {}
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
-            m = ZIP_NAME_RE.search(line.strip().replace("\\", "/").rsplit("/", 1)[-1])
-            if m and m[2].lower() not in ("json", "zip"):  # metadata and archives, not photos
-                exts.setdefault(m[1], set()).add(m[2].lower())
+            name = line.strip().replace("\\", "/").rsplit("/", 1)[-1]
+            # An all-digit secret looks like an id, so such a name is recorded under both numbers.
+            for m in (ZIP_NAME_RE.search(name), ZIP_UNTITLED_RE.match(name)):
+                if m and m[2].lower() not in ("json", "zip"):  # metadata and archives, not photos
+                    exts.setdefault(m[1], set()).add(m[2].lower())
     return exts
 
 
@@ -175,7 +190,8 @@ def load_flickr(index, since, until):
             if (since and when < since) or (until and when >= until):
                 continue
             items.append({"minute": when, "title": m[4], "fid": m[5], "ext": m[6].lower(),
-                          "path": os.path.join(index.root, rel, name)})
+                          # posixpath: the caches are keyed by the server's paths, even on Windows
+                          "path": posixpath.join(index.root, rel, name)})
     items.sort(key=lambda f: (f["minute"], f["fid"]))
     return items, ignored
 
@@ -356,7 +372,7 @@ def find_series(flickr, exif, by_second, by_name, all_assets):
 
     result = {}
     for i, (f, status, _) in enumerate(vids):
-        if status != "undated_no_name":
+        if status != "undated_no_name" or not is_renamed(f["title"]):
             continue
         dirs = set()
         for rng in (range(i - 1, -1, -1), range(i + 1, len(vids))):
@@ -398,6 +414,7 @@ def main():
                          "photos already in it are skipped, so a rerun continues where it stopped")
     ap.add_argument("--restart", action="store_true", help="Overwrite the report and start from scratch")
     ap.add_argument("--missing-list", default="flickr-missing.txt")
+    ap.add_argument("--maybe-list", default="flickr-maybe-missing.txt")
     ap.add_argument("--missing-videos", default="flickr-missing-videos.txt")
     args = ap.parse_args()
 
@@ -459,6 +476,9 @@ def main():
                         status, n = "video_in_series", len(cands)
                         a = {"local": "", "name": "; ".join(c["name"] for c in cands[:10]),
                              "path": os.path.dirname(cands[0]["path"]), "camera": "", "id": None}
+                if (status in ("missing", "undated_no_name", "video_missing", "video_no_name")
+                        and WHATSAPP_RE.match(f["title"])):
+                    status = "whatsapp"
                 cam = ""
                 if status == "undated_no_name":
                     # No date and no name match: read the camera (slow, so only these files).
@@ -479,10 +499,12 @@ def main():
             os.fsync(fh.fileno())
 
     # Summary and missing list come from the whole report, including earlier runs.
-    counts, missing, videos = Counter(), [], []
+    counts, missing, maybe, videos = Counter(), [], [], []
     with open(args.report, newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
             counts[row["status"]] += 1
+            if row["status"] == "whatsapp":
+                continue  # not wanted in the library: counted, but not in any list
             ext = row["flickr_path"].rsplit(".", 1)[-1].lower()
             absent = row["status"] in ("video_missing", "video_no_name", "missing", "undated_no_name")
             # video_one_name / video_many_names matched an existing Immich video file by name
@@ -497,9 +519,13 @@ def main():
                                   f"{row['flickr_path']}\n")
             elif row["status"] == "missing":
                 missing.append(row["flickr_path"])
-    with open(args.missing_list, "w", encoding="utf-8") as fh:
+            elif row["status"] == "undated_no_name":
+                maybe.append(row["flickr_path"])
+    with open(args.missing_list, "w", encoding="utf-8", newline="\n") as fh:
         fh.write("".join(p + "\n" for p in missing))
-    with open(args.missing_videos, "w", encoding="utf-8") as fh:
+    with open(args.maybe_list, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("".join(p + "\n" for p in maybe))
+    with open(args.missing_videos, "w", encoding="utf-8", newline="\n") as fh:
         fh.write("".join(videos))
 
     print()
@@ -507,7 +533,7 @@ def main():
         print(f"{s:>20} {counts[s]:>8}")
     print(f"{'total':>20} {sum(counts.values()):>8}")
     print(f"\nFull results: {args.report}; missing photos listed in {args.missing_list}, "
-          f"missing videos in {args.missing_videos}")
+          f"possibly missing in {args.maybe_list}, missing videos in {args.missing_videos}")
 
 
 if __name__ == "__main__":
