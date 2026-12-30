@@ -45,22 +45,28 @@ albums = api_get("albums")
 
 albums.sort(key=lambda a: a.get("albumName", "").lower())
 
+print("\n  0. Favourites")
+
 for i, album in enumerate(albums):
     print(
         f"{i + 1:3}. {album.get('albumName', 'Unnamed')} "
         f"({album.get('assetCount', '?')} assets)"
     )
 
-choice = int(input("\nSelect album number: ")) - 1
+choice = int(input("\nSelect number: "))
 
-if not 0 <= choice < len(albums):
+if not 0 <= choice <= len(albums):
     raise SystemExit("Invalid selection")
 
-album = albums[choice]
-album_id = album["id"]
-album_name = album.get("albumName", "album")
+if choice == 0:
+    search_filter = {"isFavorite": True}
+    selection_name = "Favourites"
+else:
+    album = albums[choice - 1]
+    search_filter = {"albumIds": [album["id"]]}
+    selection_name = album.get("albumName", "album")
 
-print(f"\nScanning: {album_name}")
+print(f"\nScanning: {selection_name}")
 
 # Retrieve all assets, including EXIF information
 assets = []
@@ -68,7 +74,7 @@ page = 1
 
 while True:
     result = api_post("search/metadata", {
-        "albumIds": [album_id],
+        **search_filter,
         "page": page,
         "size": PAGE_SIZE,
         "withExif": True
