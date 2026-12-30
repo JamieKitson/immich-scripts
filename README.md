@@ -17,6 +17,8 @@ export IMMICH_API_KEY=xxxx
 | [`flickr_favourites.py`](flickr_favourites.py) | Favourites in Immich the photos tagged `myfavs` on Flickr, found by capture time. Documented below. |
 | [`flickr_check.py`](flickr_check.py) | Read-only audit: checks every photo in the Flickr backup for presence in Immich and writes `flickr-check.csv`, plus lists of the missing photos (`flickr-missing.txt`), possibly missing photos (`flickr-maybe-missing.txt`) and missing videos (`flickr-missing-videos.txt`). Documented in its docstring (`--help`). |
 | [`flickr_copy_missing.py`](flickr_copy_missing.py) | Copies the photos and videos `flickr_check.py` listed as missing into the library: photos from the Flickr backup into a folder per year, videos from the Flickr export zips. Documented in its docstring (`--help`). |
+| [`flickr_gps_sidecars.py`](flickr_gps_sidecars.py) | Gives library photos the location they had on Flickr by writing new XMP sidecars (`photo.jpg.xmp`) beside them. Never changes a photo or an existing sidecar, and has `--undo`. Documented below and in its docstring (`--help`). |
+| [`copy_to_owner.py`](copy_to_owner.py) | Copies the files added by `flickr_copy_missing.py` and `flickr_gps_sidecars.py` onto another copy of the library, such as the drives from the machine that owns the Resilio folders. Never overwrites or deletes. Documented in its docstring (`--help`). |
 | [`tz_probe.py`](tz_probe.py) | Read-only test: compares what Immich stored (UTC time, `timeZone`) with each file's own EXIF, to show which timezone offset Immich applies. |
 | [`albumscans.py`](albumscans.py) | Adds every asset under a scans folder to an album (`Film Scans`), creating the album if needed. |
 | [`tagscans.py`](tagscans.py) | Tags every asset under a scans folder with a tag (`Abba Slide Scans`). |
@@ -92,6 +94,27 @@ pip install requests pillow
 # for real
 ./immich_favourites.py --url http://localhost:2283/api --apply
 ```
+
+## flickr_gps_sidecars.py
+
+Run it on the server, on a small folder first:
+
+```bash
+./flickr_gps_sidecars.py                                               # dry run, everything
+./flickr_gps_sidecars.py --only /btsync/some/folder --limit 10 --apply # pilot
+./flickr_gps_sidecars.py --undo                                        # what undoing would remove
+./flickr_gps_sidecars.py --undo --apply                                # undo
+```
+
+Keep `flickr-gps-sidecars-apply.jsonl`: it is the record of what was written, and `--undo` needs it.
+
+After writing, run Immich's **Sidecar Metadata > Discover** job so it finds the new files. It queues a
+metadata re-read of every photo without a sidecar, which takes hours on a large library, so write all
+the sidecars first and run it once.
+
+Each sidecar holds the location and a copy of the photo's own date taken. The date is needed: with a
+location alone, Immich treats a date that has no time zone as UTC and converts it to the local zone, so
+the time shown moves (seen with 4.0.1). After a pilot, check that the times shown have not changed.
 
 ## flickr_favourites.py
 
