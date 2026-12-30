@@ -74,15 +74,16 @@ while True:
         "withExif": True
     })
 
-    batch = result.get("assets", [])
-    assets.extend(batch)
+    # "assets" is a paging object: {"items": [...], "nextPage": ..., ...}
+    batch = result["assets"]
+    assets.extend(batch["items"])
 
     print(f"Retrieved {len(assets)} assets...")
 
-    if len(batch) < PAGE_SIZE:
+    if not batch.get("nextPage"):
         break
 
-    page += 1
+    page = int(batch["nextPage"])
 
 # Extract camera and lens information
 cameras = Counter()
