@@ -106,7 +106,7 @@ def decide(path, root):
             return False, "DSC_ name after D80 bought", when, None
     else:
         low = f"{make} {model}".lower()
-        if "d80" in low:
+        if re.search(r"\bd80\b", low):  # whole word: "PowerShot SD800" contains "d80"
             return False, f"Nikon D80 (EXIF {model})", when, None
         if when < D80_FROM:
             ok, reason = True, "other name, before D80 (EXIF not checked)"
